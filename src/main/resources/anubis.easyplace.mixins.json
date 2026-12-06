@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "net.anubis.client.easyplace.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "refmap": "anubis.refmap.json",
+  "client": [
+    "AccessorClientLevel",
+    "AccessorMouseHandler",
+    "InvokerBlockItem",
+    "MixinClientPacketListener"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
