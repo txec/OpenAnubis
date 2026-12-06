@@ -246,7 +246,7 @@ public final class ChunkOverlay {
       corner(lines, x1 - se, z1 - se, se, 0.0, edge);
       corner(lines, x0 + sw, z1 - sw, sw, 90.0, edge);
       WorldQuads top = WorldQuads.layer(true);
-      double y = 63.0;
+      double y = MARKER_Y;
 
       for (int i = 1; i + 1 < points; i++) {
          top.quad(
@@ -296,7 +296,7 @@ public final class ChunkOverlay {
             double z = cz + Math.sin(angle) * radius;
             point(x, z);
             if (i > 0) {
-               lines.line(previousX, 63.0, previousZ, x, 63.0, z, edge, 1.5F);
+               lines.line(previousX, MARKER_Y, previousZ, x, MARKER_Y, z, edge, 1.5F);
             }
 
             previousX = x;
@@ -321,6 +321,6 @@ public final class ChunkOverlay {
    }
 
    private static void edge(FoglessLines lines, double ax, double az, double bx, double bz, int color) {
-      lines.line(ax, 63.0, az, bx, 63.0, bz, color, 1.5F);
+      lines.line(ax, MARKER_Y, az, bx, MARKER_Y, bz, color, 1.5F);
    }
 }

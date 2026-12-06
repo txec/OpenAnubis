@@ -7,6 +7,9 @@ import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.longs.LongSets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -14,6 +17,7 @@ import java.util.concurrent.Executors;
 import net.anubis.client.event.EventHandler;
 import net.anubis.client.event.impl.BlockUpdateEvent;
 import net.anubis.client.event.impl.PacketAppliedEvent;
+import net.anubis.client.event.impl.Render2DEvent;
 import net.anubis.client.event.impl.Render3DEvent;
 import net.anubis.client.event.impl.TickEvent;
 import net.anubis.client.module.ClientModule;
@@ -21,10 +25,15 @@ import net.anubis.client.module.ModuleCategory;
 import net.anubis.client.module.setting.BooleanSetting;
 import net.anubis.client.module.setting.ColorSetting;
 import net.anubis.client.module.setting.NumberSetting;
+import net.anubis.client.util.ChunkFlagInfo;
 import net.anubis.client.util.ChunkOverlay;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.render.Camera;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import net.minecraft.world.LightType;
 import net.minecraft.world.biome.Biome;
@@ -103,6 +112,10 @@ public final class BetterSusChunkModule extends ClientModule {
    private final NumberSetting sensitivity = this.addSetting("min-flag", new NumberSetting("Sensitivity", 40.0F, 1.0F, 500.0F).step(1.0F));
    private final BooleanSetting holeFilter = this.addSetting("hole-filter", new BooleanSetting("Hole Filter", false));
    private final NumberSetting holeDistance = this.addSetting("hole-distance", new NumberSetting("Hole Distance", 2.0F, 0.0F, 8.0F).step(1.0F));
+   private final BooleanSetting hoverInfoSetting = this.addSetting("hover-info", new BooleanSetting("Hover Info", true));
+   private final NumberSetting hoverDistance = this.addSetting("hover-distance", new NumberSetting("Hover Distance", 256.0F, 16.0F, 512.0F).step(1.0F));
+   private final BooleanSetting insideInfo = this.addSetting("inside-info", new BooleanSetting("Inside Info", true));
+   private final BooleanSetting showContributors = this.addSetting("show-contributors", new BooleanSetting("Show Contributors", true));
    private final BooleanSetting customEvidence = this.addSetting("custom-evidence", new BooleanSetting("Custom Flags", false));
    private final BooleanSetting[] evidence = new BooleanSetting[]{
       this.evidence("count-kelp", "Kelp"),
@@ -139,6 +152,9 @@ public final class BetterSusChunkModule extends ClientModule {
    private volatile int generation;
    private volatile boolean dirty;
    private volatile boolean[] counted = new boolean[19];
+   private volatile long hoveredKey = Long.MIN_VALUE;
+   private volatile boolean hoverInside;
+   private volatile ChunkFlagInfo hoverInfo;
    private ExecutorService executor;
    private RegistryKey<World> worldKey;
    private int tickCounter;
@@ -151,6 +167,9 @@ public final class BetterSusChunkModule extends ClientModule {
          ModuleCategory.BASE_RAID
       );
       this.holeDistance.visibleWhen(this.holeFilter::get);
+      this.hoverDistance.visibleWhen(this.hoverInfoSetting::get);
+      this.insideInfo.visibleWhen(this.hoverInfoSetting::get);
+      this.showContributors.visibleWhen(this.hoverInfoSetting::get);
       this.simDistance.onChange(() -> this.dirty = true);
       this.holeFilter.onChange(() -> {
          if (this.holeFilter.get()) {
@@ -221,6 +240,9 @@ public final class BetterSusChunkModule extends ClientModule {
       }
 
       this.primary = LongSets.EMPTY_SET;
+      this.hoveredKey = Long.MIN_VALUE;
+      this.hoverInside = false;
+      this.hoverInfo = null;
       this.tickCounter = 0;
    }
 
@@ -274,11 +296,14 @@ public final class BetterSusChunkModule extends ClientModule {
       BetterSusChunkModule.Source fresh = this.scanChunk(level, key, chunk);
       synchronized (this.lock) {
          if (expected == this.generation) {
+            int oldWeight = old == null ? 0 : old.weight();
+            int[] evidence = fresh.weight() >= oldWeight || old == null ? fresh.byKind() : old.byKind();
             BetterSusChunkModule.Record merged = new BetterSusChunkModule.Record(
                fresh.clears() || old != null && old.clears(),
                this.simDistance.getInt(),
                fresh.hole() || old != null && old.hole(),
-               Math.max(fresh.weight(), old == null ? 0 : old.weight())
+               Math.max(fresh.weight(), oldWeight),
+               evidence
             );
             this.scanned.add(key);
             this.records.put(key, merged);
@@ -346,6 +371,10 @@ public final class BetterSusChunkModule extends ClientModule {
       boolean donut = donutServer();
       boolean[] counts = this.counted;
       int count = donut && counts[0] && this.kelpChunks.contains(key) ? 1 : 0;
+      int[] byKind = new int[EVIDENCE_KINDS];
+      if (count > 0) {
+         byKind[0] = count;
+      }
       BetterSusChunkModule.BlockReader blocks = new BetterSusChunkModule.BlockReader(level);
       ChunkPos pos = chunk.getPos();
       int minX = pos.getStartX();
@@ -369,6 +398,7 @@ public final class BetterSusChunkModule extends ClientModule {
                         if (kind == 15) {
                            if ((Integer)state.get(PropaguleBlock.AGE) < 4) {
                               count++;
+                              byKind[15]++;
                            }
                         } else if (kind == 16) {
                            if (bloomsOpen != null) {
@@ -380,6 +410,7 @@ public final class BetterSusChunkModule extends ClientModule {
                            }
                         } else if (owed(blocks, minX + x, baseY + y, minZ + z, state, kind, donut)) {
                            count++;
+                           byKind[kind]++;
                         }
                      }
                   }
@@ -390,6 +421,7 @@ public final class BetterSusChunkModule extends ClientModule {
 
       if (settledBlooms == 0 && lateBlooms >= 3) {
          count += lateBlooms;
+         byKind[16] += lateBlooms;
       }
 
       if ((counts[17] || counts[18]) && chunk.hasHeightmap(Type.MOTION_BLOCKING)) {
@@ -399,15 +431,17 @@ public final class BetterSusChunkModule extends ClientModule {
          for (int z = 0; z < 16; z++) {
             for (int xx = 0; xx < 16; xx++) {
                int y = heightmap.get(xx, z);
-               if (surfaceOwed(level, blocks, minX + xx, y, minZ + z, seaLevel, donut, counts)) {
+               int surface = surfaceOwed(level, blocks, minX + xx, y, minZ + z, seaLevel, donut, counts);
+               if (surface >= 0) {
                   count++;
+                  byKind[surface]++;
                }
             }
          }
       }
 
       boolean hole = this.holeFilter.get() && hasHole(level, pos);
-      return new BetterSusChunkModule.Source(count > 0, hole, count);
+      return new BetterSusChunkModule.Source(count > 0, hole, count, byKind);
    }
 
    private static int kindOf(BlockState state, boolean[] counts) {
@@ -607,11 +641,15 @@ public final class BetterSusChunkModule extends ClientModule {
       }
    }
 
-   private static boolean surfaceOwed(
+   private static int surfaceOwed(
       ClientWorld level, BetterSusChunkModule.BlockReader blocks, int x, int y, int z, int seaLevel, boolean donut, boolean[] counts
    ) {
       boolean snow = counts[17] && (!donut || !blocks.state(x, y - 1, z).isOf(Blocks.DEEPSLATE));
-      return snow && snowOwed(level, blocks, x, y, z, seaLevel) || counts[18] && iceOwed(level, blocks, x, y, z, seaLevel);
+      if (snow && snowOwed(level, blocks, x, y, z, seaLevel)) {
+         return 17;
+      } else {
+         return counts[18] && iceOwed(level, blocks, x, y, z, seaLevel) ? 18 : -1;
+      }
    }
 
    private static boolean snowOwed(ClientWorld level, BetterSusChunkModule.BlockReader blocks, int x, int y, int z, int seaLevel) {
@@ -903,13 +941,16 @@ public final class BetterSusChunkModule extends ClientModule {
                && !this.clearCoverage.containsKey(key)
                && (!holes || !this.holeNearby(cx, cz, holeReach))
                && this.support.get(key) >= threshold
-               && this.coveredSides(cx, cz, reach) >= 3) {
+               && this.coveredSides(cx, cz, reach) >= ENCLOSED_SIDES) {
                nextPrimary.add(key);
             }
          }
       }
 
       this.primary = nextPrimary;
+      this.hoveredKey = Long.MIN_VALUE;
+      this.hoverInside = false;
+      this.hoverInfo = null;
    }
 
    private boolean holeNearby(int cx, int cz, int distance) {
@@ -952,6 +993,243 @@ public final class BetterSusChunkModule extends ClientModule {
 
    public LongSet flaggedChunks() {
       return LongSets.unmodifiable(this.primary);
+   }
+
+   @EventHandler
+   public void onRender2D(Render2DEvent event) {
+      MinecraftClient mc = MinecraftClient.getInstance();
+      if (!this.hoverInfoSetting.get() || mc.world == null || mc.player == null || mc.currentScreen != null || mc.options.hudHidden) {
+         this.hoveredKey = Long.MIN_VALUE;
+         this.hoverInside = false;
+         this.hoverInfo = null;
+         return;
+      }
+
+      Camera camera = mc.gameRenderer.getCamera();
+      if (camera == null || !camera.isReady()) {
+         return;
+      }
+
+      Vec3d hit = this.hoverPoint(camera);
+      long key;
+      boolean inside = false;
+      if (hit == null) {
+         if (!this.insideInfo.get()) {
+            this.hoveredKey = Long.MIN_VALUE;
+            this.hoverInside = false;
+            this.hoverInfo = null;
+            return;
+         }
+
+         BlockPos pos = mc.player.getBlockPos();
+         key = ChunkPos.toLong(pos.getX() >> 4, pos.getZ() >> 4);
+         if (!this.primary.contains(key)) {
+            this.hoveredKey = Long.MIN_VALUE;
+            this.hoverInside = false;
+            this.hoverInfo = null;
+            return;
+         }
+
+         hit = new Vec3d(mc.player.getX(), ChunkOverlay.MARKER_Y, mc.player.getZ());
+         inside = true;
+      } else {
+         key = ChunkPos.toLong((int)Math.floor(hit.x) >> 4, (int)Math.floor(hit.z) >> 4);
+         if (!this.primary.contains(key)) {
+            this.hoveredKey = Long.MIN_VALUE;
+            this.hoverInside = false;
+            this.hoverInfo = null;
+            return;
+         }
+      }
+
+      this.hoverInside = inside;
+
+      ChunkFlagInfo info = this.hoverInfo;
+      if (key != this.hoveredKey || info == null || info.chunkKey() != key) {
+         this.hoveredKey = key;
+         info = this.buildFlagInfo(key);
+         this.hoverInfo = info;
+      }
+
+      if (info != null) {
+         this.drawHoverInfo(event.graphics, mc, info, hit);
+      }
+   }
+
+   private Vec3d hoverPoint(Camera camera) {
+      Vec3d eye = camera.getCameraPos();
+      Vec3d direction = Vec3d.fromPolar(camera.getPitch(), camera.getYaw());
+      if (Math.abs(direction.y) < 1.0E-4) {
+         return null;
+      }
+
+      double distance = (ChunkOverlay.MARKER_Y - eye.y) / direction.y;
+      return distance > 0.0 && distance <= this.hoverDistance.get() ? eye.add(direction.multiply(distance)) : null;
+   }
+
+   private ChunkFlagInfo buildFlagInfo(long key) {
+      synchronized (this.lock) {
+         BetterSusChunkModule.Record record = (BetterSusChunkModule.Record)this.records.get(key);
+         if (record == null) {
+            return null;
+         }
+
+         int cx = ChunkPos.getPackedX(key);
+         int cz = ChunkPos.getPackedZ(key);
+         int reach = 2 * this.simDistance.getInt() + 2;
+         int threshold = this.sensitivity.getInt();
+         int score = this.support.get(key);
+         int sides = this.coveredSides(cx, cz, reach);
+         boolean holeFilter = this.holeFilter.get();
+         boolean holePass = !holeFilter || !this.holeNearby(cx, cz, this.holeDistance.getInt());
+         boolean notCleared = !this.clearCoverage.containsKey(key);
+         ClientWorld level = MinecraftClient.getInstance().world;
+         boolean loaded = level != null && level.isChunkLoaded(cx, cz);
+         List<ChunkFlagInfo.Contributor> contributors = new ArrayList<>();
+         int total = 0;
+
+         for (int dx = -reach; dx <= reach; dx++) {
+            for (int dz = -reach; dz <= reach; dz++) {
+               long nearby = ChunkPos.toLong(cx + dx, cz + dz);
+               BetterSusChunkModule.Record other = (BetterSusChunkModule.Record)this.records.get(nearby);
+               if (other != null && other.clears()) {
+                  total += other.weight();
+                  contributors.add(new ChunkFlagInfo.Contributor(nearby, other.weight(), other.byKind()));
+               }
+            }
+         }
+
+         int count = contributors.size();
+         contributors.sort(Comparator.comparingInt(ChunkFlagInfo.Contributor::weight).reversed());
+         if (contributors.size() > 5) {
+            contributors = new ArrayList<>(contributors.subList(0, 5));
+         }
+
+         int[] byKind = record.byKind() == null ? new int[EVIDENCE_KINDS] : record.byKind();
+         return new ChunkFlagInfo(
+            key, score, total, count, threshold, sides, loaded, notCleared, holeFilter, holePass, record.weight(), byKind, contributors
+         );
+      }
+   }
+
+   private void drawHoverInfo(DrawContext graphics, MinecraftClient mc, ChunkFlagInfo info, Vec3d hit) {
+      int cx = ChunkPos.getPackedX(info.chunkKey());
+      int cz = ChunkPos.getPackedZ(info.chunkKey());
+      double distance = hit.distanceTo(mc.gameRenderer.getCamera().getCameraPos());
+      List<String> lines = new ArrayList<>();
+      lines.add("SUSPICIOUS CHUNK  [" + cx + ", " + cz + "]  " + (this.hoverInside ? "inside" : Math.round(distance) + "m"));
+      String hole = info.holeFilter() ? (info.holePass() ? "PASS" : "FAIL") : "OFF";
+      lines.add("Score " + info.score() + " / " + info.threshold() + "   Sides " + info.sides() + "/4   Hole " + hole);
+      lines.add("Own growth: " + kinds(info.byKind(), 4));
+
+      if (this.showContributors.get()) {
+         String sum = info.score() == info.contributorsTotal() ? "" : " (sum " + info.contributorsTotal() + "!)";
+         lines.add("Support from " + info.contributorCount() + " chunks" + sum + ":");
+
+         for (ChunkFlagInfo.Contributor contributor : info.contributors()) {
+            lines.add(
+               "  ["
+                  + ChunkPos.getPackedX(contributor.chunkKey())
+                  + ", "
+                  + ChunkPos.getPackedZ(contributor.chunkKey())
+                  + "] +"
+                  + contributor.weight()
+                  + "  "
+                  + kinds(contributor.byKind(), 3)
+            );
+         }
+
+         int hidden = info.contributorCount() - info.contributors().size();
+         if (hidden > 0) {
+            lines.add("  +" + hidden + " more");
+         }
+      }
+
+      lines.add(
+         "Checks: load "
+            + ok(info.loaded())
+            + " | notclear "
+            + ok(info.notCleared())
+            + " | score "
+            + ok(info.score() >= info.threshold())
+            + " | sides "
+            + ok(info.sides() >= ENCLOSED_SIDES)
+            + " | hole "
+            + (info.holeFilter() ? ok(info.holePass()) : "off")
+      );
+
+      TextRenderer font = mc.textRenderer;
+      int pad = 4;
+      int lineHeight = 10;
+      int width = 0;
+
+      for (String line : lines) {
+         width = Math.max(width, font.getWidth(line));
+      }
+
+      int boxWidth = width + pad * 2 + 2;
+      int boxHeight = lines.size() * lineHeight + pad * 2;
+      int screenWidth = graphics.getScaledWindowWidth();
+      int screenHeight = graphics.getScaledWindowHeight();
+      int x = screenWidth / 2 + 22;
+      int y = screenHeight / 2 + 22;
+      if (x + boxWidth > screenWidth - 4) {
+         x = screenWidth - boxWidth - 4;
+      }
+
+      if (y + boxHeight > screenHeight - 4) {
+         y = screenHeight - boxHeight - 4;
+      }
+
+      x = Math.max(4, x);
+      y = Math.max(4, y);
+      int accent = this.chunkColor.argb();
+      graphics.fill(x, y, x + boxWidth, y + boxHeight, 0xE6101014);
+      graphics.fill(x, y, x + 2, y + boxHeight, accent);
+      int textX = x + pad + 2;
+      int textY = y + pad;
+
+      for (int i = 0; i < lines.size(); i++) {
+         int color = i == 0 ? 0xFFFFFFFF : (i == lines.size() - 1 ? 0xFF8A8A94 : 0xFFC8C8D0);
+         graphics.drawText(font, lines.get(i), textX, textY + i * lineHeight, color, true);
+      }
+   }
+
+   private static String kinds(int[] byKind, int limit) {
+      if (byKind == null) {
+         return "none";
+      }
+
+      StringBuilder out = new StringBuilder();
+      int shown = 0;
+      int hidden = 0;
+
+      for (int i = 0; i < byKind.length && i < ChunkFlagInfo.KIND_NAMES.length; i++) {
+         if (byKind[i] <= 0) {
+            continue;
+         }
+
+         if (shown < limit) {
+            if (shown > 0) {
+               out.append(", ");
+            }
+
+            out.append(ChunkFlagInfo.KIND_NAMES[i]).append(' ').append(byKind[i]);
+            shown++;
+         } else {
+            hidden++;
+         }
+      }
+
+      if (shown == 0) {
+         return "none";
+      }
+
+      return hidden > 0 ? out.append(" +").append(hidden).toString() : out.toString();
+   }
+
+   private static String ok(boolean value) {
+      return value ? "OK" : "FAIL";
    }
 
    @EventHandler
@@ -1037,10 +1315,10 @@ public final class BetterSusChunkModule extends ClientModule {
    }
 
    @Environment(EnvType.CLIENT)
-   private record Record(boolean clears, int radius, boolean hole, int weight) {
+   private record Record(boolean clears, int radius, boolean hole, int weight, int[] byKind) {
    }
 
    @Environment(EnvType.CLIENT)
-   private record Source(boolean clears, boolean hole, int weight) {
+   private record Source(boolean clears, boolean hole, int weight, int[] byKind) {
    }
 }
